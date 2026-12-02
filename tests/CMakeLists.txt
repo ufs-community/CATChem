@@ -400,6 +400,18 @@ add_test(
 )
 catchem_label_tests("configuration;build" test_build_options)
 
+# The workaround for Kokkos installs that name a missing include directory
+# must leave Kokkos alone when it is built from source in the same tree. The
+# test is the configure of a stand-in tree, which needs no compiler.
+add_test(
+  NAME test_kokkos_in_tree_targets
+  COMMAND
+    ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/kokkos_in_tree_targets -B
+    ${CMAKE_CURRENT_BINARY_DIR}/kokkos-in-tree-targets
+    -DCATCHEM_SOURCE_DIR=${PROJECT_SOURCE_DIR}
+)
+catchem_label_tests("configuration;build" test_kokkos_in_tree_targets)
+
 add_executable(test_separate_memory test_separate_memory.cpp)
 target_link_libraries(test_separate_memory PRIVATE CATChem_core_cpp)
 add_test(NAME test_separate_memory COMMAND test_separate_memory)
@@ -755,6 +767,14 @@ if(PYTHON_EXECUTABLE)
       ${CMAKE_CURRENT_SOURCE_DIR}/test_compare_nuopc_tracer_extrema.py
   )
   catchem_label_tests("regression;boundary" test_compare_nuopc_tracer_extrema)
+endif()
+# util/fetch_deps.sh, run offline against stand-in repositories.
+if(PYTHON_EXECUTABLE)
+  add_test(
+    NAME test_fetch_deps
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_deps.py
+  )
+  catchem_label_tests("configuration;build" test_fetch_deps)
 endif()
 if(PYTHON_EXECUTABLE)
   add_test(

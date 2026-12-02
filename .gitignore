@@ -1,5 +1,9 @@
 build*/
 _build*/
+
+# Dependency sources fetched by util/fetch_deps.sh
+/deps/
+
 bin/
 obj/
 out/

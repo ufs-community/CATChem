@@ -227,6 +227,34 @@ cmake .. \
     -DENABLE_MPI=ON
 ```
 
+### Building Without a Network (HPC Compute Nodes)
+
+When CATChem is built with Kokkos (`-DCATCHEM_ENABLE_KOKKOS=ON`) and the software stack has no Kokkos of the required version, CMake downloads Kokkos at configure time. A MUSICA build (`-DCATCHEM_BUILD_MUSICA=ON`) downloads four more sources: Mechanism Configuration, MICM, MIAM and TUV-x. A compute node usually has no network, so fetch the sources first on a node that has it:
+
+```bash
+git submodule update --init --recursive
+./util/fetch_deps.sh
+```
+
+The script writes shallow checkouts to `deps/` in the repository (gitignored), with `deps/manifest.txt` (the commit of each) and `deps/catchem-deps.cmake`. CATChem's `CMakeLists.txt` reads that file by itself, so the configure command does not change, and a host model that adds CATChem with `add_subdirectory()` passes nothing. The configure output says so:
+
+```text
+-- Using fetched dependency sources from /path/to/CATChem/deps
+```
+
+To make CMake fail instead of reaching for the network when a source is missing, add `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`.
+
+The build needs `deps/` to be writable: Mechanism Configuration, MICM and MIAM each write a generated `version.hpp` into their own source directory when CMake configures them.
+
+| Option | Meaning |
+|--------|---------|
+| `--prefix DIR` | Put the sources in `DIR` instead of `deps/`, and configure with `-C DIR/catchem-deps.cmake` |
+| `--list` | Print the table (FetchContent name, repository, ref) and exit |
+
+A second run fetches nothing: a directory already at its ref is left alone. A directory at another ref (the pin moved since the fetch) is an error, and the script asks you to remove it; it deletes nothing it did not create in the same run.
+
+The refs are the ones CMake would download: `CATCHEM_KOKKOS_VERSION` in `CMakeLists.txt` and the pins of the MUSICA submodule (`src/external/musica/cmake/dependencies.cmake`). `tests/test_fetch_deps.py` fails when they differ. A Kokkos install found by `find_package` still takes precedence over the fetched source. GoogleTest (only the test suite needs it) is not fetched.
+
 ### macOS with Homebrew
 
 ```bash
