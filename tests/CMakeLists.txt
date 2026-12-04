@@ -776,6 +776,15 @@ if(PYTHON_EXECUTABLE)
   )
   catchem_label_tests("configuration;build" test_fetch_deps)
 endif()
+# cmake/CATChemMpiTest.cmake, with a stand-in project and a stand-in launcher.
+if(PYTHON_EXECUTABLE)
+  add_test(
+    NAME test_mpi_test_launch
+    COMMAND
+      ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_mpi_test_launch.py
+  )
+  catchem_label_tests("configuration;build" test_mpi_test_launch)
+endif()
 if(PYTHON_EXECUTABLE)
   add_test(
     NAME test_check_fortran_core_imports
@@ -822,6 +831,9 @@ add_test(NAME test_catchem_gaschem_units COMMAND test_catchem_gaschem_units)
 # so its usage requirements arrive transitively; its Fortran modules live
 # in the cap's module directory.
 if(CATCHEM_BUILD_NUOPC)
+  # Each test below starts ESMF, so each runs as one rank under the MPI
+  # launcher (catchem_add_mpi_test), never as a bare executable.
+  include(${PROJECT_SOURCE_DIR}/cmake/CATChemMpiTest.cmake)
   # libesmf.a references the MPI C++ bindings; an executable link needs
   # them explicitly (the cap static library never resolves them itself).
   find_package(MPI COMPONENTS Fortran CXX REQUIRED)
@@ -859,9 +871,9 @@ if(CATCHEM_BUILD_NUOPC)
     COPY ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/host_conformance
     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME test_nuopc_transform
-    COMMAND test_nuopc_transform
+    TARGET test_nuopc_transform
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
   catchem_label_tests("integration;dataflow;boundary" test_nuopc_transform)
@@ -917,9 +929,9 @@ if(CATCHEM_BUILD_NUOPC)
     COPY ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/host_conformance
     DESTINATION ${NUOPC_CONTRACT_RUN_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME nuopc_contract_valid
-    COMMAND nuopc_contract_harness
+    TARGET nuopc_contract_harness
     WORKING_DIRECTORY ${NUOPC_CONTRACT_RUN_DIR}
   )
   # A lifecycle regression must fail rather than leave CI or a developer's
@@ -927,9 +939,10 @@ if(CATCHEM_BUILD_NUOPC)
   set_tests_properties(nuopc_contract_valid PROPERTIES TIMEOUT 30)
   catchem_label_tests("integration;contract;boundary" nuopc_contract_valid)
   # The failure case of the cap's one-DE-per-PET rule: the harness's shared grid with two DEs on one PET.
-  add_test(
+  catchem_add_mpi_test(
     NAME nuopc_contract_multi_de_fails
-    COMMAND nuopc_contract_harness multi_de
+    TARGET nuopc_contract_harness
+    ARGS multi_de
     WORKING_DIRECTORY ${NUOPC_CONTRACT_RUN_DIR}
   )
   set_tests_properties(nuopc_contract_multi_de_fails PROPERTIES TIMEOUT 30)
@@ -967,9 +980,9 @@ if(CATCHEM_BUILD_NUOPC)
       ${CMAKE_CURRENT_SOURCE_DIR}/CATChem_emission.yml
     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME test_nuopc_diag_output
-    COMMAND test_nuopc_diag_output
+    TARGET test_nuopc_diag_output
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
   catchem_label_tests("integration;diagnostics" test_nuopc_diag_output)
@@ -1011,9 +1024,10 @@ if(CATCHEM_BUILD_NUOPC)
     file_missing_time_coord
     file_point_daily
   )
-    add_test(
+    catchem_add_mpi_test(
       NAME nuopc_emis_source_${_case}
-      COMMAND test_nuopc_emis_source ${_case}
+      TARGET test_nuopc_emis_source
+      ARGS ${_case}
       WORKING_DIRECTORY ${EMIS_SOURCE_RUN_DIR}
     )
     set_tests_properties(nuopc_emis_source_${_case} PROPERTIES TIMEOUT 60)
