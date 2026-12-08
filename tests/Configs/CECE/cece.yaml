@@ -12,7 +12,8 @@ driver:
   amio_worker_threads: 1
   amio_staging_buffer_count: 2
   amio_staging_buffer_capacity_bytes: 4194304
-  amio_prefetch_depth: 1
+  amio_prefetch_depth: 0
+  amio_staging_max_idle_bytes: 0
 species:
   so2_aviation_lto_so2_aviation:
   - field: so2_aviation_lto_so2_aviation
