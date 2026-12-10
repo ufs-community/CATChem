@@ -18,6 +18,9 @@ module dataatm_services
       NUOPC_ModelGet
    use catchem_nuopc_interface, only: load_field_config, field_config
    implicit none
+   !> DEs of the shared grid on this PET: 1 normally, 2 for the multi_de failure case (the driver decomposes
+   !! the grid accordingly and the mock fields stay unfilled, since CATChem must stop before reading them).
+   integer, save :: data_grid_des = 1
 contains
    subroutine SetServices(model, rc)
       type(ESMF_GridComp) :: model
@@ -129,6 +132,7 @@ contains
       integer :: k, rank
 
       rc = ESMF_SUCCESS
+      if (data_grid_des /= 1) return
       call ESMF_FieldGet(field, name=field_name, rank=rank, rc=rc)
       if (rc /= ESMF_SUCCESS) return
       select case (rank)
@@ -139,6 +143,12 @@ contains
        case (3)
          nullify(f3); call ESMF_FieldGet(field, farrayPtr=f3, rc=rc)
          if (rc /= ESMF_SUCCESS) return
+         if (index(trim(field_name), 'extemis_') == 1) then
+            ! An emission import (extemis_<category>_<variable>): a small flux on every level; the cap takes
+            ! level 1 for a 2-D category.
+            f3 = 1.0e-10_ESMF_KIND_R8
+            return
+         end if
          select case (trim(field_name))
           case ('inst_pres_interface')
             do k = 1, size(f3, 3)
@@ -271,7 +281,7 @@ module contract_driver_services
       label_SetModelServices, NUOPC_DriverAddComp
    use NUOPC_Connector, only: connectorSS => SetServices
    use cc_nuopc, only: CATChem_SetServices => SetServices
-   use dataatm_services, only: DataATM_SetServices => SetServices
+   use dataatm_services, only: DataATM_SetServices => SetServices, data_grid_des
    implicit none
    logical, save :: model_services_called = .false.
 contains
@@ -307,7 +317,7 @@ contains
       call NUOPC_DriverAddComp(driver, "DataATM", &
          compSetServicesRoutine=DataATM_SetServices, comp=dataatm, rc=rc)
       if (rc /= ESMF_SUCCESS) return
-      data_grid = ESMF_GridCreateNoPeriDim(maxIndex=(/4, 2/), rc=rc)
+      data_grid = ESMF_GridCreateNoPeriDim(maxIndex=(/4, 2/), regDecomp=(/data_grid_des, 1/), rc=rc)
       if (rc /= ESMF_SUCCESS) return
       call ESMF_GridAddCoord(data_grid, staggerLoc=ESMF_STAGGERLOC_CENTER, rc=rc)
       if (rc /= ESMF_SUCCESS) return
@@ -343,8 +353,11 @@ program nuopc_contract_harness
    use ESMF
    use contract_driver_services, only: ContractDriver_SetServices => SetServices, &
       driver_services_seen
+   use dataatm_services, only: data_grid_des
    use catchem_nuopc_interface, only: load_field_config, transform_nuopc_to_catchem, &
-      transform_catchem_to_nuopc, field_config, cc_wrap_type, update_pm_diagnostics
+      transform_catchem_to_nuopc, field_config, cc_wrap_type, update_pm_diagnostics, &
+      catchem_emis_bind_imports
+   use catchem_nuopc_emis_mod, only: catchem_emis_init, catchem_emis_copy_imports
    use catchem_bridge_error, only: CC_SUCCESS
    use catchem_bridge_precision, only: fp, exact_equal
    use CATChem_API, only: CATChem_Model
@@ -403,6 +416,11 @@ program nuopc_contract_harness
    type(ESMF_Array) :: array
    type(ESMF_Info) :: tracer_info
    type(ESMF_Time) :: currTime
+   type(ESMF_Clock) :: emis_clock
+   type(ESMF_Time) :: emis_start, emis_stop
+   type(ESMF_TimeInterval) :: emis_step
+   type(ESMF_Field) :: bad_field
+   integer :: anthro_idx, ino
    real(ESMF_KIND_R8), pointer :: fptr2(:, :), fptr3(:, :, :), fptr4(:, :, :, :)
    real(c_double), pointer :: z0_ptr(:,:) => null()
    type(c_ptr) :: raw_z0_ptr
@@ -418,6 +436,32 @@ program nuopc_contract_harness
    character(len=128) :: exchange_tracer_names(ntr), exchange_tracer_units(ntr)
    character(len=64), parameter :: parity_expected(3) = [character(len=64) :: &
       'unfamiliar_alpha', 'unfamiliar_beta', 'unfamiliar_gamma']
+
+   ! The failure case `nuopc_contract_harness multi_de`: the shared grid with two DEs on this PET. CATChem's
+   ! InitializeP2 must stop with a named error (one DE per PET), not run on the last DE's coordinates.
+   block
+      character(len=32) :: mode
+      call get_command_argument(1, mode)
+      if (trim(mode) == 'multi_de') then
+         data_grid_des = 2
+         call ESMF_Initialize(defaultCalKind=ESMF_CALKIND_GREGORIAN, &
+            defaultlogfilename="nuopc_contract_multi_de.log", rc=rc)
+         call check(rc, "ESMF_Initialize")
+         driver_comp = ESMF_GridCompCreate(name="contract_driver", rc=rc)
+         call check(rc, "GridCompCreate driver")
+         call ESMF_GridCompSetServices(driver_comp, ContractDriver_SetServices, rc=rc)
+         call check(rc, "GridCompSetServices driver")
+         call ESMF_GridCompInitialize(driver_comp, userRc=urc, rc=rc)
+         if (rc == ESMF_SUCCESS .and. urc == ESMF_SUCCESS) &
+            error stop 'FAIL: CATChem initialized on a PET with two DEs'
+         call ESMF_LogFlush(rc=rc)
+         if (.not. log_has('PET0.nuopc_contract_multi_de.log', 'CATChem needs one DE per PET')) &
+            error stop 'FAIL: no "CATChem needs one DE per PET" error in PET0.nuopc_contract_multi_de.log'
+         print *, 'PASS: CATChem stops initialization on a PET with two DEs'
+         call ESMF_Finalize(rc=rc)
+         stop
+      end if
+   end block
 
    call ESMF_Initialize(defaultCalKind=ESMF_CALKIND_GREGORIAN, &
       defaultlogfilename="test_nuopc_transform.log", rc=rc)
@@ -640,6 +684,77 @@ program nuopc_contract_harness
       call check(rc, "StateAdd")
    end do
 
+   ! 3b. Emission imports (mapping entries extemis/<category>/<variable>). The lifecycle config activates the
+   !     anthro category, so its seven imports bind to the anthro fields; a field whose level count disagrees
+   !     with the model is rejected by name, and the copy lands level 1 of the import in emission_data.
+   call ESMF_TimeIntervalSet(emis_step, s=600, rc=rc)
+   call check(rc, "emission clock step")
+   call ESMF_TimeSet(emis_start, yy=2021, mm=3, dd=22, h=6, rc=rc)
+   call check(rc, "emission clock start")
+   emis_stop = emis_start + emis_step
+   emis_clock = ESMF_ClockCreate(timeStep=emis_step, startTime=emis_start, stopTime=emis_stop, rc=rc)
+   call check(rc, "emission clock")
+   call catchem_emis_init(cc_wrap%ext_emis, cc_wrap%catchem_model%cpp_core_ptr, nx, ny, nz, emis_clock, rc)
+   if (rc /= CC_SUCCESS) error stop 'catchem_emis_init failed for the lifecycle config'
+   anthro_idx = 0
+   do i = 1, cc_wrap%ext_emis%n_categories
+      if (trim(cc_wrap%ext_emis%categories(i)%category_name) == 'anthro') anthro_idx = i
+   end do
+   if (anthro_idx == 0) error stop 'the lifecycle config did not configure the anthro category'
+   ! The negative case: extemis_anthro_NO with nz + 1 levels must be refused by name.
+   call ESMF_StateRemove(importState, (/'extemis_anthro_NO'/), rc=rc)
+   call check(rc, "StateRemove extemis_anthro_NO")
+   bad_field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
+      ungriddedLBound=(/1/), ungriddedUBound=(/nz + 1/), name='extemis_anthro_NO', rc=rc)
+   call check(rc, "FieldCreate extemis_anthro_NO with nz + 1 levels")
+   call ESMF_StateAdd(importState, (/bad_field/), rc=rc)
+   call check(rc, "StateAdd extemis_anthro_NO with nz + 1 levels")
+   call catchem_emis_bind_imports(cc_wrap, importState, rc)
+   if (rc == ESMF_SUCCESS) error stop 'an emission import with nz + 1 levels was accepted'
+   print *, 'PASS: emission import level-extent check rejects nz + 1 levels (named error in the log)'
+   call ESMF_StateRemove(importState, (/'extemis_anthro_NO'/), rc=rc)
+   call check(rc, "StateRemove the wrong-extent field")
+   call ESMF_FieldDestroy(bad_field, rc=rc)
+   call check(rc, "FieldDestroy the wrong-extent field")
+   ! The sharing rule: a connected import the connector did not reference-share is refused by name.
+   bad_field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
+      ungriddedLBound=(/1/), ungriddedUBound=(/nz/), name='extemis_anthro_NO', rc=rc)
+   call check(rc, "FieldCreate an unshared extemis_anthro_NO")
+   call set_share_status(bad_field, 'not shared')
+   call ESMF_StateAdd(importState, (/bad_field/), rc=rc)
+   call check(rc, "StateAdd an unshared extemis_anthro_NO")
+   call catchem_emis_bind_imports(cc_wrap, importState, rc)
+   if (rc == ESMF_SUCCESS) error stop 'an emission import with ShareStatusField=not shared was accepted'
+   print *, 'PASS: emission import sharing check rejects ShareStatusField=not shared (named error in the log)'
+   call ESMF_StateRemove(importState, (/'extemis_anthro_NO'/), rc=rc)
+   call check(rc, "StateRemove the unshared field")
+   call ESMF_FieldDestroy(bad_field, rc=rc)
+   call check(rc, "FieldDestroy the unshared field")
+   field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
+      ungriddedLBound=(/1/), ungriddedUBound=(/nz/), name='extemis_anthro_NO', rc=rc)
+   call check(rc, "FieldCreate extemis_anthro_NO")
+   call set_share_status(field, 'shared')
+   call ESMF_FieldGet(field, farrayPtr=fptr3, rc=rc)
+   call check(rc, "FieldGet extemis_anthro_NO")
+   fptr3 = 2.0e-10_ESMF_KIND_R8
+   call ESMF_StateAdd(importState, (/field/), rc=rc)
+   call check(rc, "StateAdd extemis_anthro_NO")
+   call catchem_emis_bind_imports(cc_wrap, importState, rc)
+   if (rc /= ESMF_SUCCESS) error stop 'catchem_emis_bind_imports failed on the valid import state'
+   if (.not. cc_wrap%ext_emis%categories(anthro_idx)%from_import) error stop 'anthro is not import-fed after binding'
+   print *, 'PASS: emission import bound for every anthro field'
+   call catchem_emis_copy_imports(cc_wrap%ext_emis%categories(anthro_idx), nz, rc)
+   if (rc /= CC_SUCCESS) error stop 'catchem_emis_copy_imports failed'
+   ino = cc_wrap%ext_emis%categories(anthro_idx)%find_field('NO')
+   if (ino <= 0) error stop 'anthro/NO is not a field of the anthro category'
+   if (any(shape(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data) /= (/nx, ny, nz, 1/))) &
+      error stop 'emission_data of an import-fed category is not (nx, ny, nz, 1)'
+   if (.not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data(1, 1, 1, 1), 2.0e-10_fp)) &
+      error stop 'emission_data(1,1,1,1) is not level 1 of the import'
+   if (.not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data(1, 1, 2, 1), 0.0_fp)) &
+      error stop 'emission_data above level 1 is not zero for a 2-D category'
+   print *, 'PASS: emission import copied into emission_data (level 1 of the import, zero above, shape nx x ny x nz x 1)'
+
    ! 4. Drive the production transform — the exact ursa run-phase path
    call ESMF_TimeSet(currTime, yy=2021, mm=3, dd=22, h=6, rc=rc)
    call check(rc, "TimeSet")
@@ -813,6 +928,24 @@ contains
       end do
    end subroutine parity_from_c
 
+   logical function log_has(path, text)
+      character(len=*), intent(in) :: path, text
+      character(len=4096) :: line
+      integer :: unit, ios
+      log_has = .false.
+      open(newunit=unit, file=path, status='old', action='read', iostat=ios)
+      if (ios /= 0) return
+      do
+         read(unit, '(A)', iostat=ios) line
+         if (ios /= 0) exit
+         if (index(line, text) > 0) then
+            log_has = .true.
+            exit
+         end if
+      end do
+      close(unit)
+   end function log_has
+
    subroutine check(rc_in, what)
       integer, intent(in) :: rc_in
       character(len=*), intent(in) :: what
@@ -821,5 +954,17 @@ contains
          error stop 1
       end if
    end subroutine check
+
+   !> The connector's verdict on a field, as NUOPC stores it (NUOPC_refdoc 2.3.6: key /NUOPC/Instance/<name>).
+   subroutine set_share_status(target_field, status)
+      type(ESMF_Field), intent(inout) :: target_field
+      character(len=*), intent(in) :: status
+      type(ESMF_Info) :: info
+      integer :: rc_info
+      call ESMF_InfoGetFromHost(target_field, info, rc=rc_info)
+      call check(rc_info, "InfoGetFromHost for ShareStatusField")
+      call ESMF_InfoSet(info, "/NUOPC/Instance/ShareStatusField", status, rc=rc_info)
+      call check(rc_info, "InfoSet ShareStatusField")
+   end subroutine set_share_status
 
 end program nuopc_contract_harness
