@@ -309,6 +309,8 @@ processes:
       lon_name: lon
       vertical_dist: Ppbl
       plume_rise: sofiev
+      diurnal_bb: true
+      use_oc_fbb: true
       apply_method: add
       reverse_vertical: false
       diagnostics: false
