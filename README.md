@@ -127,6 +127,8 @@ There [are options](https://cmake.org/cmake/help/book/mastering-cmake/chapter/Te
 
 Edit `tests/CMakelists.txt` to add new tests.
 
+The NUOPC tests start ESMF, which initializes MPI, so each runs as one rank under the MPI launcher that CMake found (`MPIEXEC_EXECUTABLE`), for instance `mpiexec -n 1 <test>`. Some MPI libraries cannot initialize in a program that no launcher started; Intel MPI inside a Slurm job is one. To use another launcher, set it when configuring, as for any MPI program built with CMake: `-DMPIEXEC_EXECUTABLE=$(command -v srun) -DMPIEXEC_NUMPROC_FLAG=-n`. Add such a test with `catchem_add_mpi_test` (`cmake/CATChemMpiTest.cmake`), not with `add_test`.
+
 ## Super Intelligence (SI) Disclosure
 
 Portions of this code were generated/augmented using agentic SI models and has been reviewed and validated consistent with NOAA's [SI Statement](https://www.noaa.gov/nao-216-128-artificial-intelligence-in-noaa).

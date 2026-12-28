@@ -130,7 +130,14 @@ if(TARGET yaml-cpp AND NOT TARGET yaml-cpp::yaml-cpp)
   add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
 endif()
 if(TARGET yaml-cpp::yaml-cpp AND NOT TARGET yaml-cpp)
-  add_library(yaml-cpp ALIAS yaml-cpp::yaml-cpp)
+  # An installed yaml-cpp (CATCHEM_USE_SYSTEM_YAML_CPP=ON, or a build without
+  # NUOPC) brings only the imported yaml-cpp::yaml-cpp. An ALIAS of an imported
+  # target is visible in this directory alone, so `yaml-cpp` elsewhere
+  # (src/process/gaschem, src/process/photolysis, cc_nuopc) became a raw
+  # -lyaml-cpp on the consumers' link lines. A GLOBAL interface target
+  # resolves the plain name in every directory.
+  add_library(yaml-cpp INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(yaml-cpp INTERFACE yaml-cpp::yaml-cpp)
 endif()
 
 #
@@ -147,6 +154,10 @@ if(CATCHEM_BUILD_MUSICA)
   set(MUSICA_ENABLE_MICM ON)
   set(MUSICA_ENABLE_TUVX ON)
   set(MUSICA_ENABLE_CARMA OFF)
+  # MIEM (MUSICA's emissions model) is not used by CATChem; MUSICA 0.18
+  # turned it on by default, and its NetCDF lookup does not know the
+  # NetCDF::NetCDF_C targets CATChem's FindNetCDF defines.
+  set(MUSICA_ENABLE_MIEM OFF)
 
   # Add MUSICA as a subdirectory
   add_subdirectory(musica)

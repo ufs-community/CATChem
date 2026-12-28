@@ -22,6 +22,21 @@ project(CATChem VERSION ${CATCHEM_VERSION} LANGUAGES Fortran C CXX)
 set(CATCHEM_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(CATCHEM_SRC_DIR "${CATCHEM_ROOT_DIR}/src")
 
+# Dependency sources fetched ahead of an offline build by util/fetch_deps.sh:
+# one FETCHCONTENT_SOURCE_DIR_<NAME> cache entry each, so that the
+# FetchContent calls below (Kokkos) and in MUSICA download nothing. Read from
+# CATChem's own directory, so a host model that adds CATChem as a
+# subdirectory passes nothing. An entry already in the cache (-C, -D, or a
+# component added earlier) is kept.
+set(_catchem_deps_file "${CMAKE_CURRENT_SOURCE_DIR}/deps/catchem-deps.cmake")
+if(EXISTS "${_catchem_deps_file}")
+  include("${_catchem_deps_file}")
+  message(
+    STATUS
+    "Using fetched dependency sources from ${CMAKE_CURRENT_SOURCE_DIR}/deps"
+  )
+endif()
+
 # Build provenance baked into the core so diagnostic files can carry it
 # (feature 013, FR-011/C-10).  The git commit is captured at configure time;
 # a non-repository or missing-git source tree degrades to "unknown" rather
@@ -106,47 +121,10 @@ if(CATCHEM_ENABLE_KOKKOS)
   if(Kokkos_FOUND)
     message(STATUS "Using system Kokkos ${Kokkos_VERSION}")
 
-    # Work around a packaging bug in some Kokkos installs where the exported
-    # Kokkos targets advertise a non-existent "/include" path in
-    # INTERFACE_INCLUDE_DIRECTORIES (its _IMPORT_PREFIX resolves to "/"). CMake
-    # treats this as a hard error at generate time, so strip any include
-    # directories that do not actually exist on disk. This must be applied to
-    # every imported Kokkos target because Kokkos::kokkos inherits include
-    # directories transitively from its component targets.
-    foreach(
-      _kokkos_target
-      Kokkos::kokkos
-      Kokkos::kokkoscore
-      Kokkos::kokkoscontainers
-      Kokkos::kokkosalgorithms
-      Kokkos::kokkossimd
-    )
-      if(TARGET ${_kokkos_target})
-        get_target_property(
-          _kokkos_include_dirs
-          ${_kokkos_target}
-          INTERFACE_INCLUDE_DIRECTORIES
-        )
-        if(_kokkos_include_dirs)
-          set(_kokkos_include_dirs_clean "")
-          foreach(_kokkos_inc IN LISTS _kokkos_include_dirs)
-            if(_kokkos_inc MATCHES "\\$<" OR EXISTS "${_kokkos_inc}")
-              list(APPEND _kokkos_include_dirs_clean "${_kokkos_inc}")
-            else()
-              message(
-                STATUS
-                "Dropping non-existent include directory '${_kokkos_inc}' from ${_kokkos_target}"
-              )
-            endif()
-          endforeach()
-          set_target_properties(
-            ${_kokkos_target}
-            PROPERTIES
-              INTERFACE_INCLUDE_DIRECTORIES "${_kokkos_include_dirs_clean}"
-          )
-        endif()
-      endif()
-    endforeach()
+    # Strip include directories that an install names and that do not exist
+    # (see the function for the packaging bug this works around).
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CATChemKokkosTargets.cmake")
+    catchem_drop_missing_kokkos_include_dirs()
   else()
     message(
       STATUS

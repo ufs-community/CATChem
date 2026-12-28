@@ -99,7 +99,9 @@ program test_nuopc_diag_output
    call run_case_narrow('CATChem_diag_narrow_config.yml', 'diag_narrow.nc', nfail)
    print *, 'PASS: diag_list volume filter satisfied (US3)'
 
-   call ESMF_Finalize(endflag=ESMF_END_KEEPMPI)
+   ! Finalizes MPI too, as the other NUOPC tests do: under an MPI launcher a
+   ! rank that exits without it has failed, whatever its exit status.
+   call ESMF_Finalize(rc=rc)
 
    if (nfail > 0) then
       write(msg, '(A,I0,A)') 'FAIL: ', nfail, ' diagnostic-output assertion(s) failed'

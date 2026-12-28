@@ -400,6 +400,18 @@ add_test(
 )
 catchem_label_tests("configuration;build" test_build_options)
 
+# The workaround for Kokkos installs that name a missing include directory
+# must leave Kokkos alone when it is built from source in the same tree. The
+# test is the configure of a stand-in tree, which needs no compiler.
+add_test(
+  NAME test_kokkos_in_tree_targets
+  COMMAND
+    ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/kokkos_in_tree_targets -B
+    ${CMAKE_CURRENT_BINARY_DIR}/kokkos-in-tree-targets
+    -DCATCHEM_SOURCE_DIR=${PROJECT_SOURCE_DIR}
+)
+catchem_label_tests("configuration;build" test_kokkos_in_tree_targets)
+
 add_executable(test_separate_memory test_separate_memory.cpp)
 target_link_libraries(test_separate_memory PRIVATE CATChem_core_cpp)
 add_test(NAME test_separate_memory COMMAND test_separate_memory)
@@ -756,6 +768,23 @@ if(PYTHON_EXECUTABLE)
   )
   catchem_label_tests("regression;boundary" test_compare_nuopc_tracer_extrema)
 endif()
+# util/fetch_deps.sh, run offline against stand-in repositories.
+if(PYTHON_EXECUTABLE)
+  add_test(
+    NAME test_fetch_deps
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_deps.py
+  )
+  catchem_label_tests("configuration;build" test_fetch_deps)
+endif()
+# cmake/CATChemMpiTest.cmake, with a stand-in project and a stand-in launcher.
+if(PYTHON_EXECUTABLE)
+  add_test(
+    NAME test_mpi_test_launch
+    COMMAND
+      ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_mpi_test_launch.py
+  )
+  catchem_label_tests("configuration;build" test_mpi_test_launch)
+endif()
 if(PYTHON_EXECUTABLE)
   add_test(
     NAME test_check_fortran_core_imports
@@ -802,6 +831,9 @@ add_test(NAME test_catchem_gaschem_units COMMAND test_catchem_gaschem_units)
 # so its usage requirements arrive transitively; its Fortran modules live
 # in the cap's module directory.
 if(CATCHEM_BUILD_NUOPC)
+  # Each test below starts ESMF, so each runs as one rank under the MPI
+  # launcher (catchem_add_mpi_test), never as a bare executable.
+  include(${PROJECT_SOURCE_DIR}/cmake/CATChemMpiTest.cmake)
   # libesmf.a references the MPI C++ bindings; an executable link needs
   # them explicitly (the cap static library never resolves them itself).
   find_package(MPI COMPONENTS Fortran CXX REQUIRED)
@@ -839,9 +871,9 @@ if(CATCHEM_BUILD_NUOPC)
     COPY ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/host_conformance
     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME test_nuopc_transform
-    COMMAND test_nuopc_transform
+    TARGET test_nuopc_transform
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
   catchem_label_tests("integration;dataflow;boundary" test_nuopc_transform)
@@ -897,15 +929,24 @@ if(CATCHEM_BUILD_NUOPC)
     COPY ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/host_conformance
     DESTINATION ${NUOPC_CONTRACT_RUN_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME nuopc_contract_valid
-    COMMAND nuopc_contract_harness
+    TARGET nuopc_contract_harness
     WORKING_DIRECTORY ${NUOPC_CONTRACT_RUN_DIR}
   )
   # A lifecycle regression must fail rather than leave CI or a developer's
   # test run waiting indefinitely in a NUOPC phase.
   set_tests_properties(nuopc_contract_valid PROPERTIES TIMEOUT 30)
   catchem_label_tests("integration;contract;boundary" nuopc_contract_valid)
+  # The failure case of the cap's one-DE-per-PET rule: the harness's shared grid with two DEs on one PET.
+  catchem_add_mpi_test(
+    NAME nuopc_contract_multi_de_fails
+    TARGET nuopc_contract_harness
+    ARGS multi_de
+    WORKING_DIRECTORY ${NUOPC_CONTRACT_RUN_DIR}
+  )
+  set_tests_properties(nuopc_contract_multi_de_fails PROPERTIES TIMEOUT 30)
+  catchem_label_tests("integration;contract;boundary" nuopc_contract_multi_de_fails)
 
   # Feature 013: generic process-diagnostic writer round-trip.  This links the
   # NUOPC cap directly (not the self-contained cc_nuopc archive) so the build
@@ -939,10 +980,57 @@ if(CATCHEM_BUILD_NUOPC)
       ${CMAKE_CURRENT_SOURCE_DIR}/CATChem_emission.yml
     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
   )
-  add_test(
+  catchem_add_mpi_test(
     NAME test_nuopc_diag_output
-    COMMAND test_nuopc_diag_output
+    TARGET test_nuopc_diag_output
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
   catchem_label_tests("integration;diagnostics" test_nuopc_diag_output)
+
+  # processes/extemis/source (file | nuopc_import) and the emission-open log lines: one executable, one
+  # test per case, each with its own ESMF log in emis_source/ (see test_nuopc_emis_source.F90).
+  add_executable(test_nuopc_emis_source test_nuopc_emis_source.F90)
+  target_link_libraries(
+    test_nuopc_emis_source
+    PRIVATE NUOPC_CATChem_cap CATChem CATChem_core MPI::MPI_Fortran MPI::MPI_CXX
+  )
+  set_target_properties(
+    test_nuopc_emis_source
+    PROPERTIES
+      Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/include
+      LINKER_LANGUAGE Fortran
+  )
+  target_include_directories(
+    test_nuopc_emis_source
+    PRIVATE
+      ${CMAKE_BINARY_DIR}/include
+      $<TARGET_PROPERTY:NUOPC_CATChem_cap,Fortran_MODULE_DIRECTORY>
+  )
+  set(EMIS_SOURCE_RUN_DIR ${CMAKE_CURRENT_BINARY_DIR}/emis_source)
+  file(MAKE_DIRECTORY ${EMIS_SOURCE_RUN_DIR})
+  file(GLOB _emis_source_configs ${CMAKE_CURRENT_SOURCE_DIR}/emis_source/*.yml)
+  file(
+    COPY ${_emis_source_configs} ${CMAKE_CURRENT_SOURCE_DIR}/CATChem_species.yml
+    DESTINATION ${EMIS_SOURCE_RUN_DIR}
+  )
+  foreach(
+    _case
+    file_reads
+    import_no_reads
+    import_unconnected
+    import_point_active
+    import_nongridded_active
+    import_point_inactive
+    file_missing_time_coord
+    file_point_daily
+  )
+    catchem_add_mpi_test(
+      NAME nuopc_emis_source_${_case}
+      TARGET test_nuopc_emis_source
+      ARGS ${_case}
+      WORKING_DIRECTORY ${EMIS_SOURCE_RUN_DIR}
+    )
+    set_tests_properties(nuopc_emis_source_${_case} PROPERTIES TIMEOUT 60)
+    catchem_label_tests("integration;boundary" nuopc_emis_source_${_case})
+  endforeach()
 endif()

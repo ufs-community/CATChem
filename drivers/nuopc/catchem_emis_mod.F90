@@ -52,6 +52,10 @@ module catchem_nuopc_emis_mod
    ! Public interfaces
    public :: catchem_emis_init
    public :: catchem_emis_update
+   public :: catchem_emis_bind_import
+   public :: catchem_emis_finish_binding
+   public :: catchem_emis_copy_imports
+   public :: catchem_emis_read  ! the file-path reader of one category (source: file); tests drive it directly
    public :: catchem_emis_finalize
    public :: catchem_emis_write_diagnostics
    public :: catchem_map_points_to_grid
@@ -261,7 +265,7 @@ contains
       ! Local variables
       integer :: localrc, icat, n_categories, active_category_index
       logical :: extemis_activate, category_active
-      character(len=EMIS_MAXSTR) :: msg, category_name
+      character(len=EMIS_MAXSTR) :: msg, category_name, c_buf
       character(len=*), parameter :: pName = 'catchem_emis_init'
 
       ! Initialize
@@ -295,6 +299,29 @@ contains
       end if
 
       ext_emis_data%diagnostic = (catchem_config_get_yaml_bool(core_ptr, 'processes/extemis/global_diagnostics' // c_null_char, 1_c_int) /= 0)
+
+      ! processes/extemis/source: 'file' (the readers; the default when absent) or 'nuopc_import' (every active
+      ! category from connected NUOPC imports, no file opened). ConfigManager::validate() rejects any other
+      ! value before this point; the check here keeps the module safe when driven without it.
+      call catchem_config_get_yaml_string(core_ptr, 'processes/extemis/source' // c_null_char, c_buf, &
+         int(len(c_buf), c_int), '' // c_null_char)
+      call clean_c_string(c_buf)
+      if (len_trim(c_buf) == 0) then
+         call catchem_config_get_yaml_string(core_ptr, 'process/extemis/source' // c_null_char, c_buf, &
+            int(len(c_buf), c_int), 'file' // c_null_char)
+         call clean_c_string(c_buf)
+      end if
+      if (trim(c_buf) /= 'file' .and. trim(c_buf) /= 'nuopc_import') then
+         write(msg, '(A,A,A,A)') trim(pName), ': processes/extemis/source: unknown source value: ', trim(c_buf), &
+            '; use one of: file, nuopc_import'
+         call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
+      ext_emis_data%source = trim(c_buf)
+      call ESMF_LogWrite(trim(pName)//': extemis source='//trim(ext_emis_data%source), ESMF_LOGMSG_INFO, rc=localrc)
+      if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+         line=__LINE__, file=__FILE__, rcToReturn=rc)) return
 
       if (extemis_activate) then
          ! Check if emission mapping is loaded in C++ ConfigManager
@@ -331,6 +358,16 @@ contains
                   end if
 
                   active_category_index = ext_emis_data%n_categories
+                  if (trim(ext_emis_data%source) == 'nuopc_import') then
+                     ! Imports only: a point or non-gridded category has no NUOPC import path, and the timing
+                     ! setup is the init-time file open (AQMIO_ReadTimeCoord), so neither happens here.
+                     call catchem_emis_require_gridded(ext_emis_data%categories(active_category_index), localrc)
+                     if (localrc /= CC_SUCCESS) then
+                        rc = CC_FAILURE
+                        return
+                     end if
+                     cycle
+                  end if
                   call catchem_emis_setup_timing(ext_emis_data%categories(active_category_index), clock, localrc)
                   if (localrc /= CC_SUCCESS) then
                      write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed timing setup for category: ', trim(category_name)
@@ -397,77 +434,12 @@ contains
       do i = 1, ext_emis_data%n_categories
          if (.not. ext_emis_data%categories(i)%is_active) cycle
 
-         ! Determine the current calendar period key for this category's frequency.
-         call catchem_emis_period_key(ext_emis_data%categories(i)%frequency, &
-            current_time, period_key, localrc)
-         if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-            line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-
-         ! For a single multi-record monthly climatology with linear time
-         ! interpolation, the interpolation bracket changes at mid-month (not at
-         ! the month start), so re-read the two bracketing slices at mid-month.
-         ! With monthly_anchor=='file' the bracket follows the file's record
-         ! timestamps (MAPL ExtData match); key on the lower record's month.
-         if (trim(ext_emis_data%categories(i)%frequency) == 'monthly' .and. &
-            trim(ext_emis_data%categories(i)%time_interpolation) == 'linear' .and. &
-            ext_emis_data%categories(i)%n_times >= 2) then
-            if (trim(ext_emis_data%categories(i)%monthly_anchor) == 'file') then
-               call emis_file_time_bracket(ext_emis_data%categories(i), current_time, blo_month, bfrac, localrc)
-               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-               call ESMF_TimeGet(current_time, yy=blo_year, rc=localrc)
-               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-               period_key = blo_year*100 + blo_month
-            else
-               call catchem_emis_month_bracket(current_time, blo_year, blo_month, bfrac, localrc)
-               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-               period_key = blo_year*100 + blo_month
-            end if
-         end if
-
-         ! Daily-mean files interpolated linearly are valid at 12Z, so the bracket of two
-         ! consecutive-day 12Z knots changes at noon.  Key on the lower knot's day
-         ! (= date of curr_time - 12h) so the re-read fires at 12Z, not midnight.
-         ! With daily_hold (MAPL ExtData refresh-cadence match), the [D-1,D] bracket
-         ! is held for the whole day and refreshed at 00Z, so key on curr_time's date.
-         if (trim(ext_emis_data%categories(i)%frequency) == 'daily' .and. &
-            trim(ext_emis_data%categories(i)%time_interpolation) == 'linear') then
-            if (ext_emis_data%categories(i)%daily_hold) then
-               call ESMF_TimeGet(current_time, yy=lo_yy, mm=lo_mm, dd=lo_dd, rc=localrc)
-            else
-               call ESMF_TimeIntervalSet(half_day, h=12, rc=localrc)
-               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-               call ESMF_TimeGet(current_time - half_day, yy=lo_yy, mm=lo_mm, dd=lo_dd, rc=localrc)
-            end if
-            if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-               line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-            period_key = lo_yy*10000 + lo_mm*100 + lo_dd
-         end if
-
-         if (period_key /= ext_emis_data%categories(i)%last_period_key) then
-
-            call ESMF_TimeGet(current_time, timeString=timeString, rc=localrc)
-            if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-               line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
-
-            call ESMF_LogWrite(trim(pName)//': reading emission for '// &
-               trim(ext_emis_data%categories(i)%category_name)// &
-               " @ "//trim(timeString), ESMF_LOGMSG_DEBUG, rc=localrc)
-            if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-               line=__LINE__, file=__FILE__, rcToReturn=rc)) return
-
-            if (ext_emis_data%categories(i)%n_times == 0 .and. &
-               index(trim(ext_emis_data%categories(i)%source_file), '%') == 0) then
-               ext_emis_data%categories(i)%irec = ext_emis_data%categories(i)%irec + 1
-            end if
-
-            call catchem_emis_read(ext_emis_data%categories(i), ext_emis_data%regrid_cache, IO, grid, &
-               nlev, current_time, localrc)
+         if (ext_emis_data%categories(i)%from_import) then
+            ! Every field of this category is a connected NUOPC import: the provider (CECE) regridded and
+            ! time-interpolated the slice already, so copy it in place of the period-key/read/blend machinery.
+            call catchem_emis_copy_imports(ext_emis_data%categories(i), nlev, localrc)
             if (localrc /= CC_SUCCESS) then
-               write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to read data for category: ', &
+               write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to copy NUOPC imports for category: ', &
                   trim(ext_emis_data%categories(i)%category_name)
                call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
                if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
@@ -475,22 +447,111 @@ contains
                rc = CC_FAILURE
                return
             end if
+         else if (trim(ext_emis_data%source) == 'nuopc_import') then
+            ! catchem_emis_finish_binding guarantees every active category is import-fed; never fall back to a file.
+            write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: category is not import-fed under source nuopc_import: ', &
+               trim(ext_emis_data%categories(i)%category_name)
+            call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+            rc = CC_FAILURE
+            return
+         else
 
-            ext_emis_data%categories(i)%last_period_key = period_key
-         end if
+            ! Determine the current calendar period key for this category's frequency.
+            call catchem_emis_period_key(ext_emis_data%categories(i)%frequency, &
+               current_time, period_key, localrc)
+            if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+               line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
 
-         if (ext_emis_data%categories(i)%needs_time_blend) then
-            call catchem_emis_blend_time(ext_emis_data%categories(i), current_time, localrc)
-            if (localrc /= CC_SUCCESS) then
-               write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to blend time for category: ', &
-                  trim(ext_emis_data%categories(i)%category_name)
-               call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+            ! For a single multi-record monthly climatology with linear time
+            ! interpolation, the interpolation bracket changes at mid-month (not at
+            ! the month start), so re-read the two bracketing slices at mid-month.
+            ! With monthly_anchor=='file' the bracket follows the file's record
+            ! timestamps (MAPL ExtData match); key on the lower record's month.
+            if (trim(ext_emis_data%categories(i)%frequency) == 'monthly' .and. &
+               trim(ext_emis_data%categories(i)%time_interpolation) == 'linear' .and. &
+               ext_emis_data%categories(i)%n_times >= 2) then
+               if (trim(ext_emis_data%categories(i)%monthly_anchor) == 'file') then
+                  call emis_file_time_bracket(ext_emis_data%categories(i), current_time, blo_month, bfrac, localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+                  call ESMF_TimeGet(current_time, yy=blo_year, rc=localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+                  period_key = blo_year*100 + blo_month
+               else
+                  call catchem_emis_month_bracket(current_time, blo_year, blo_month, bfrac, localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+                  period_key = blo_year*100 + blo_month
+               end if
+            end if
+
+            ! Daily-mean files interpolated linearly are valid at 12Z, so the bracket of two
+            ! consecutive-day 12Z knots changes at noon.  Key on the lower knot's day
+            ! (= date of curr_time - 12h) so the re-read fires at 12Z, not midnight.
+            ! With daily_hold (MAPL ExtData refresh-cadence match), the [D-1,D] bracket
+            ! is held for the whole day and refreshed at 00Z, so key on curr_time's date.
+            if (trim(ext_emis_data%categories(i)%frequency) == 'daily' .and. &
+               trim(ext_emis_data%categories(i)%time_interpolation) == 'linear') then
+               if (ext_emis_data%categories(i)%daily_hold) then
+                  call ESMF_TimeGet(current_time, yy=lo_yy, mm=lo_mm, dd=lo_dd, rc=localrc)
+               else
+                  call ESMF_TimeIntervalSet(half_day, h=12, rc=localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+                  call ESMF_TimeGet(current_time - half_day, yy=lo_yy, mm=lo_mm, dd=lo_dd, rc=localrc)
+               end if
+               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+               period_key = lo_yy*10000 + lo_mm*100 + lo_dd
+            end if
+
+            if (period_key /= ext_emis_data%categories(i)%last_period_key) then
+
+               call ESMF_TimeGet(current_time, timeString=timeString, rc=localrc)
+               if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                  line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return
+
+               call ESMF_LogWrite(trim(pName)//': reading emission for '// &
+                  trim(ext_emis_data%categories(i)%category_name)// &
+                  " @ "//trim(timeString), ESMF_LOGMSG_DEBUG, rc=localrc)
                if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
                   line=__LINE__, file=__FILE__, rcToReturn=rc)) return
-               rc = CC_FAILURE
-               return
+
+               if (ext_emis_data%categories(i)%n_times == 0 .and. &
+                  index(trim(ext_emis_data%categories(i)%source_file), '%') == 0) then
+                  ext_emis_data%categories(i)%irec = ext_emis_data%categories(i)%irec + 1
+               end if
+
+               call catchem_emis_read(ext_emis_data%categories(i), ext_emis_data%regrid_cache, IO, grid, &
+                  nlev, current_time, localrc)
+               if (localrc /= CC_SUCCESS) then
+                  write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to read data for category: ', &
+                     trim(ext_emis_data%categories(i)%category_name)
+                  call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+                  rc = CC_FAILURE
+                  return
+               end if
+
+               ext_emis_data%categories(i)%last_period_key = period_key
             end if
-         end if
+
+            if (ext_emis_data%categories(i)%needs_time_blend) then
+               call catchem_emis_blend_time(ext_emis_data%categories(i), current_time, localrc)
+               if (localrc /= CC_SUCCESS) then
+                  write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to blend time for category: ', &
+                     trim(ext_emis_data%categories(i)%category_name)
+                  call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+                  if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+                     line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+                  rc = CC_FAILURE
+                  return
+               end if
+            end if
+
+         end if ! from_import
 
          call catchem_emis_apply(ext_emis_data%categories(i), ext_emis_data%global_scale, core_ptr, dt, current_time, localrc)
          if (localrc /= CC_SUCCESS) then
@@ -510,6 +571,186 @@ contains
          line=__LINE__, file=__FILE__, rcToReturn=rc)) return
 
    end subroutine catchem_emis_update
+
+   !> \brief Bind a connected NUOPC import to one gridded emission field
+   !!
+   !! The pointer is the provider's own allocation (NUOPC reference sharing), nx x ny x nlev on the model
+   !! grid with level 1 at the surface; catchem_emis_copy_imports reads it every step in place of the file
+   !! readers. An inactive or unconfigured category is not an error (bound stays .false.); a point category,
+   !! a field that is not in the category's emission map, or an extent other than nx x ny x nlev is.
+   subroutine catchem_emis_bind_import(ext_emis_data, category_name, field_name, standard_name, fptr, nx, ny, nlev, bound, rc)
+      type(ExtEmisDataType), intent(inout), target :: ext_emis_data
+      character(len=*), intent(in) :: category_name  !< Category of the mapping path extemis/<category>/<variable>
+      character(len=*), intent(in) :: field_name     !< File variable name (the key of the emission map)
+      character(len=*), intent(in) :: standard_name  !< NUOPC standard name, for the messages
+      real(ESMF_KIND_R8), pointer, intent(in) :: fptr(:,:,:) !< The import field's DE-local data
+      integer, intent(in) :: nx, ny, nlev            !< The model's local grid and level count
+      logical, intent(out) :: bound                  !< True when the field now reads from the import
+      integer, intent(out) :: rc
+
+      type(ExtEmisCategoryType), pointer :: category
+      integer :: icat, i, ifield, localrc
+      character(len=EMIS_MAXSTR) :: msg
+      character(len=*), parameter :: pName = 'catchem_emis_bind_import'
+
+      rc = CC_SUCCESS
+      bound = .false.
+      icat = 0
+      do i = 1, ext_emis_data%n_categories
+         if (trim(ext_emis_data%categories(i)%category_name) == trim(category_name)) then
+            icat = i
+            exit
+         end if
+      end do
+      if (icat == 0) then
+         call ESMF_LogWrite(trim(pName)//': import '//trim(standard_name)//' not bound: category '// &
+            trim(category_name)//' is not configured or not active', ESMF_LOGMSG_INFO, rc=localrc)
+         if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+         return
+      end if
+      category => ext_emis_data%categories(icat)
+      if (.not. category%is_active) then
+         call ESMF_LogWrite(trim(pName)//': import '//trim(standard_name)//' not bound: category '// &
+            trim(category_name)//' is inactive', ESMF_LOGMSG_INFO, rc=localrc)
+         if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+         return
+      end if
+      if (is_point_category(category) .or. .not. category%gridded) then
+         write(msg, '(A,A,A,A,A)') trim(pName), ': import ', trim(standard_name), ' targets the point category ', trim(category_name)
+         call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
+      ifield = category%find_field(trim(field_name))
+      if (ifield <= 0) then
+         write(msg, '(A,A,A,A,A,A,A)') trim(pName), ': import ', trim(standard_name), ': field ', trim(field_name), &
+            ' is not in the emission map of category ', trim(category_name)
+         call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
+      if (.not. associated(fptr)) then
+         call ESMF_LogWrite(trim(pName)//': import '//trim(standard_name)//' has no data pointer', ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
+      if (size(fptr, 1) /= nx .or. size(fptr, 2) /= ny .or. size(fptr, 3) /= nlev) then
+         write(msg, '(A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'CATChem: emission import ', trim(standard_name), ' has ', &
+            size(fptr, 3), ' levels on ', size(fptr, 1), 'x', size(fptr, 2), ', expected ', nlev, ' on ', nx, 'x', ny
+         call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
+      category%fields(ifield)%import_data => fptr
+      category%fields(ifield)%from_import = .true.
+      bound = .true.
+      call ESMF_LogWrite('CATChem: bound emission import '//trim(standard_name)//' to '//trim(category_name)// &
+         '/'//trim(field_name), ESMF_LOGMSG_INFO, rc=localrc)
+      if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+         line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+   end subroutine catchem_emis_bind_import
+
+   !> \brief Settle, after all bindings, which categories read from imports
+   !!
+   !! A category is import-fed only when every one of its fields is bound; a partly bound category is an
+   !! error (a silent mix of file and import data would be impossible to reason about).
+   subroutine catchem_emis_finish_binding(ext_emis_data, rc)
+      type(ExtEmisDataType), intent(inout) :: ext_emis_data
+      integer, intent(out) :: rc
+
+      integer :: i, j, n_bound, localrc
+      character(len=EMIS_MAXSTR) :: msg
+      character(len=*), parameter :: pName = 'catchem_emis_finish_binding'
+
+      rc = CC_SUCCESS
+      do i = 1, ext_emis_data%n_categories
+         if (.not. ext_emis_data%categories(i)%is_active) cycle
+         n_bound = 0
+         do j = 1, ext_emis_data%categories(i)%n_fields
+            if (ext_emis_data%categories(i)%fields(j)%from_import) n_bound = n_bound + 1
+         end do
+         if (trim(ext_emis_data%source) == 'nuopc_import' .and. n_bound /= ext_emis_data%categories(i)%n_fields) then
+            ! Imports only: every field of every active category must be connected; a source_file is never a fallback.
+            do j = 1, ext_emis_data%categories(i)%n_fields
+               if (ext_emis_data%categories(i)%fields(j)%from_import) cycle
+               write(msg, '(A,A,A,A,A,A,A)') 'CATChem: extemis source nuopc_import: category ', &
+                  trim(ext_emis_data%categories(i)%category_name), ' has no connected import extemis_', &
+                  trim(ext_emis_data%categories(i)%category_name), '_', &
+                  trim(ext_emis_data%categories(i)%fields(j)%field_name), ' (no file fallback)'
+               call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_ERROR, rc=localrc)
+               exit
+            end do
+            rc = CC_FAILURE
+            return
+         end if
+         if (n_bound == 0) cycle
+         if (n_bound /= ext_emis_data%categories(i)%n_fields) then
+            write(msg, '(A,A,A,I0,A,I0,A)') trim(pName), ': category ', trim(ext_emis_data%categories(i)%category_name), ': ', &
+               n_bound, ' of ', ext_emis_data%categories(i)%n_fields, ' fields come from imports; a category is all imports or all file'
+            call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+            rc = CC_FAILURE
+            return
+         end if
+         ext_emis_data%categories(i)%from_import = .true.
+         write(msg, '(A,A,A,I0,A)') 'CATChem: category ', trim(ext_emis_data%categories(i)%category_name), ': ', n_bound, &
+            ' field(s) read from NUOPC imports'
+         call ESMF_LogWrite(msg, ESMF_LOGMSG_INFO, rc=localrc)
+         if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+      end do
+   end subroutine catchem_emis_finish_binding
+
+   !> \brief Copy the current slice of every bound import into the category's emission_data
+   !!
+   !! Keeps the shape contract of the file readers, (nx, ny, nlev, 1) for every field (the reader resizes 3-D
+   !! fields only, extemifield_init allocates the model levels): a 2-D category takes the import's level 1 and
+   !! zero above it, a 3-D one every level, flipped when the category sets reverse_vertical. Called every step;
+   !! the provider's time interpolation makes the period keys and the blend unnecessary.
+   subroutine catchem_emis_copy_imports(category, nlev, rc)
+      type(ExtEmisCategoryType), intent(inout) :: category
+      integer, intent(in) :: nlev
+      integer, intent(out) :: rc
+
+      integer :: ifield, nx, ny, nz_field, localrc
+      character(len=EMIS_MAXSTR) :: msg
+      character(len=*), parameter :: pName = 'catchem_emis_copy_imports'
+
+      rc = CC_SUCCESS
+      do ifield = 1, category%n_fields
+         if (.not. category%fields(ifield)%from_import .or. .not. associated(category%fields(ifield)%import_data)) then
+            write(msg, '(A,A,A,A,A)') trim(pName), ': field ', trim(category%fields(ifield)%field_name), ' of category ', &
+               trim(category%category_name)//' has no bound import'
+            call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
+            rc = CC_FAILURE
+            return
+         end if
+         nx = size(category%fields(ifield)%import_data, 1)
+         ny = size(category%fields(ifield)%import_data, 2)
+         nz_field = nlev
+         if (allocated(category%fields(ifield)%emission_data)) then
+            if (size(category%fields(ifield)%emission_data, 1) /= nx .or. &
+               size(category%fields(ifield)%emission_data, 2) /= ny .or. &
+               size(category%fields(ifield)%emission_data, 3) /= nz_field .or. &
+               size(category%fields(ifield)%emission_data, 4) /= 1) deallocate(category%fields(ifield)%emission_data)
+         end if
+         if (.not. allocated(category%fields(ifield)%emission_data)) allocate(category%fields(ifield)%emission_data(nx, ny, nz_field, 1))
+         if (category%is_2d) then
+            category%fields(ifield)%emission_data(:,:,:,1) = 0.0_fp
+            category%fields(ifield)%emission_data(:,:,1,1) = real(category%fields(ifield)%import_data(:,:,1), fp)
+         else if (category%reverse_vertical) then
+            category%fields(ifield)%emission_data(:,:,:,1) = real(category%fields(ifield)%import_data(:,:,nlev:1:-1), fp)
+         else
+            category%fields(ifield)%emission_data(:,:,:,1) = real(category%fields(ifield)%import_data(:,:,1:nlev), fp)
+         end if
+         category%fields(ifield)%nx = nx
+         category%fields(ifield)%ny = ny
+         category%fields(ifield)%nz = nz_field
+         category%fields(ifield)%is_2d = category%is_2d
+         category%fields(ifield)%is_loaded = .true.
+      end do
+   end subroutine catchem_emis_copy_imports
 
    !> Inspect the source variables rather than assuming that every field in a
    !! category has the category-level rank.  AQMIO files commonly combine
@@ -531,6 +772,7 @@ contains
          category%fields(ifield)%nlev_file = 1
       end do
 
+      call catchem_emis_log_open(category%category_name, 'rank_probe', filename)
       nc_status = nf90_open(trim(filename), NF90_NOWRITE, ncid)
       if (nc_status /= NF90_NOERR) return
 
@@ -724,6 +966,7 @@ contains
 
       !open file (Note: although AQMIO_Read can open file in its source code, it gives zeros for some reason.
       !           So we have to open it here first.)
+      call catchem_emis_log_open(category_name, 'tile', filename)
       call AQMIO_Open(IO, filename, iomode="read", iofmt=AQMIO_FMT_NETCDF, rc=localrc)
       if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
          line=__LINE__,  file=__FILE__,  rcToReturn=rc)) return  ! bail out
@@ -973,6 +1216,7 @@ contains
             block
                integer :: nt2
                integer, allocatable :: d2a(:), s2a(:)
+               call catchem_emis_log_open(category_name, 'time_coord', filename_next)
                call AQMIO_ReadTimeCoord(trim(filename_next), nt2, d2a, s2a, rc=localrc)
                if (localrc == ESMF_SUCCESS .and. nt2 >= 1) then
                   category%bt2_date = d2a(1)
@@ -1011,6 +1255,7 @@ contains
                dstField  = esmf_field, &
                latname   = trim(category%latname), &
                lonname   = trim(category%lonname), &
+               category  = trim(category_name), &
                regrid_method_name = trim(category%regrid_method), &
                timeSlice = category%irec, &
                didRegrid = didRegrid, &
@@ -1052,6 +1297,7 @@ contains
                      dstField  = esmf_field, &
                      latname   = trim(category%latname), &
                      lonname   = trim(category%lonname), &
+                     category  = trim(category_name), &
                      regrid_method_name = trim(category%regrid_method), &
                      timeSlice = irec_next, &
                      didRegrid = didRegrid, &
@@ -1064,6 +1310,7 @@ contains
                      dstField  = esmf_field, &
                      latname   = trim(category%latname), &
                      lonname   = trim(category%lonname), &
+                     category  = trim(category_name), &
                      regrid_method_name = trim(category%regrid_method), &
                      timeSlice = irec_next, &
                      didRegrid = didRegrid, &
@@ -1104,6 +1351,7 @@ contains
                   dstField  = esmf_field, &
                   latname   = trim(category%latname), &
                   lonname   = trim(category%lonname), &
+                  category  = trim(category_name), &
                   regrid_method_name = trim(category%regrid_method), &
                   timeSlice = category%irec, &
                   levelSlice = klev, &
@@ -1144,6 +1392,7 @@ contains
                         dstField  = esmf_field, &
                         latname   = trim(category%latname), &
                         lonname   = trim(category%lonname), &
+                        category  = trim(category_name), &
                         regrid_method_name = trim(category%regrid_method), &
                         timeSlice = irec_next, &
                         levelSlice = klev, &
@@ -1157,6 +1406,7 @@ contains
                         dstField  = esmf_field, &
                         latname   = trim(category%latname), &
                         lonname   = trim(category%lonname), &
+                        category  = trim(category_name), &
                         regrid_method_name = trim(category%regrid_method), &
                         timeSlice = irec_next, &
                         levelSlice = klev, &
@@ -2005,6 +2255,37 @@ contains
          fmt == 'volcano_rc')
    end function is_point_category
 
+   !> \brief Log one emission input open, before it happens (ESMF_LOGMSG_DEBUG)
+   !!
+   !! One line per open, `CATChem: emission open category=<category> reader=<reader> path=<path>`, so a PET log
+   !! shows exactly which inventory files a run read (none under processes/extemis/source: nuopc_import).
+   subroutine catchem_emis_log_open(category_name, reader, path)
+      character(len=*), intent(in) :: category_name  !< Emission category
+      character(len=*), intent(in) :: reader         !< tile | regrid | time_coord | rank_probe | point_rc
+      character(len=*), intent(in) :: path           !< File about to be opened
+      integer :: localrc
+      call ESMF_LogWrite('CATChem: emission open category='//trim(category_name)//' reader='//trim(reader)// &
+         ' path='//trim(path), ESMF_LOGMSG_DEBUG, rc=localrc)
+   end subroutine catchem_emis_log_open
+
+   !> \brief Refuse a point or non-gridded category under processes/extemis/source: nuopc_import
+   !!
+   !! Point sources (format volcano | point | point_rc | volcano_rc, or gridded: false) have no NUOPC import
+   !! path; only their file reader can feed them.
+   subroutine catchem_emis_require_gridded(category, rc)
+      type(ExtEmisCategoryType), intent(in) :: category
+      integer, intent(out) :: rc
+      integer :: localrc
+      character(len=EMIS_MAXSTR) :: msg
+      rc = CC_SUCCESS
+      if (.not. is_point_category(category) .and. category%gridded) return
+      write(msg, '(A,A,A,A,A,L1,A)') 'catchem_emis_init: extemis source nuopc_import: category ', &
+         trim(category%category_name), ' is a point source (format=', trim(category%format), ', gridded=', &
+         category%gridded, '); point sources need source: file'
+      call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_ERROR, rc=localrc)
+      rc = CC_FAILURE
+   end subroutine catchem_emis_require_gridded
+
    !> \brief Find the model layer (1..nz) whose edge interval contains altitude h
    !!
    !! Orientation-agnostic: each layer k spans [min(zedge(k),zedge(k+1)),
@@ -2086,6 +2367,7 @@ contains
       ! Block label to read inside the .rc file (GOCART convention: 'volcano')
       label = 'volcano'
 
+      call catchem_emis_log_open(category%category_name, 'point_rc', filename)
       open(newunit=iounit, file=trim(filename), status='old', action='read', iostat=ios)
       if (ios /= 0) then
          call ESMF_LogWrite(trim(pName)//': cannot open point file: '//trim(filename), &
@@ -3143,12 +3425,19 @@ contains
       ! For non-template static-path files, pre-load time coordinates so that
       ! find_time_index can determine the correct initial irec even when the file
       ! contains more time slices than the arithmetic assumption (e.g. 14-month files).
+      ! A point category's source is an ASCII .rc table with no time coordinate
+      ! (catchem_emis_read_points resolves it per read), so it is not probed. A failed
+      ! read stops init instead of leaving the first update to fail on the same file.
       if (trim(category%frequency) /= 'static' .and. &
+         .not. is_point_category(category) .and. &
          index(trim(category%source_file), '%') == 0 .and. &
          .not. is_null_filename(category%source_file) .and. &
          category%n_times == 0) then
          call catchem_emis_read_time_coord(trim(category%source_file), category, localrc)
-         ! Non-fatal: if time coord read fails, fall through to arithmetic below
+         if (localrc /= CC_SUCCESS) then
+            rc = CC_FAILURE
+            return
+         end if
          category%last_resolved_file = trim(category%source_file)
       end if
 
@@ -3328,6 +3617,7 @@ contains
          return
       end if
 
+      call catchem_emis_log_open(category%category_name, 'time_coord', filename)
       call AQMIO_ReadTimeCoord(trim(filename), nt, dates, secs, rc=localrc)
       if (localrc /= ESMF_SUCCESS) then
          write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed reading time coord from: ', trim(filename)
