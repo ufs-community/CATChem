@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.1.2-rc.2 (2026-12-28)
+
+### Bug Fixes
+
+- Update sensible heat flux nuopc mapping
+  ([#226](https://github.com/ufs-community/CATChem/pull/226),
+  [`dd76b28`](https://github.com/ufs-community/CATChem/commit/dd76b28e9271bc4654bd812de01cf86bf188b6f5))
+
+
 ## v2.1.2-rc.1 (2026-11-24)
 
 ### Bug Fixes
